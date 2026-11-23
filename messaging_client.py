@@ -527,7 +527,8 @@ class MessagingClient:
         temp_public_key_bytes = temp_public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         
         shared_key = temp_private_key.exchange(temp_public_key)
-        signed_temp_public_key = b64e(temp_private_key.sign(temp_public_key_bytes))
+        restored_private_key = Ed25519PrivateKey.from_private_bytes(b64d(self.state["identity_priv"]))
+        signed_temp_public_key = (restored_private_key).sign(temp_public_key_bytes)
        
         envelope = {
             "from": self.state["client_id"],
@@ -544,7 +545,7 @@ class MessagingClient:
         # 3. Store the key in self.state (keyed by peer_id) so you do not have
         #    to repeat this, and so it survives a restart. Then return it.tImplementedError("TODO: agree_key")
         self.state["keys"] = derived_key    
-        return self.state["keys"]
+        return signed_temp_public_key.priv.private_bytes(serialization.Encoding.Raw,serialization.PrivateFormat.Raw,serialization.NoEncryption())
         raise NotImplementedError("TODO: agree_key")
 
 
@@ -556,16 +557,30 @@ class MessagingClient:
         # 1. If you have no shared key with peer_id yet: look them up
         #    (GET /lookup/<peer_id>), verify their keys (verify_contact_keys),
         #    and agree a key (agree_key).
-        if bool(self.state["peers"]) == False:
-            lookupURL = f"{self.server_url}/lookup/{peer_id}"
-            r = requests.get(lookupURL)
-            if r.status_code != 404:
-                peer_record = json.loads(r.text)
-                try:
-                    self.verify_contact_keys(peer_id, peer_record)
-                except SecurityError:
-                    print("Failed to verify peer")
-                self.agree_key(peer_id, peer_record)
+        if peer_id not in self.state["peers"]:
+            try:
+                peer_record = self._request('GET', f'/lookup/{peer_id}') #Look up peer_id
+            except ServerError:
+                print("Peer was not found")
+    
+            try:
+                self.verify_contact_keys(peer_id, peer_record) #verify keys
+            except SecurityError:
+                print("Failed to verify peer")
+
+            signed_temp_public_key_bytes = self.agree_key(peer_id, peer_record) #Store public key to end to peer
+
+            envelope = {
+                "from": self.state["client_id"],
+                "to": peer_id,
+                "message": b64e(signed_temp_public_key_bytes),
+                "nonce": None,
+            }
+
+            try:
+                data = self._request('POST', '/send', envelope)
+            except ServerError:
+                print(data)
 
         # 2. Encrypt and authenticate the text with that key, so only peer_id
         #    can read it and any change is detected. Never reuse a nonce/IV with
@@ -580,14 +595,15 @@ class MessagingClient:
         envelope = {
             "from": self.state["client_id"],
             "to": peer_id,
-            "type": "message",
             "message": b64e(encryptedMessage),
             "nonce": b64e(nonce),
-            "header": self.auth_headers("POST", "/send", text)
-        }
+        }   
 
-        
-        r = requests.post(self.server_url, data = json.dumps(envelope))
+        try:
+            data = self._request('POST', '/send', envelope)
+        except ServerError:
+            print(data)
+
 
         return None
         raise NotImplementedError("TODO: send_message")
