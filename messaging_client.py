@@ -293,15 +293,23 @@ class MessagingClient:
     def create_identity(self, name: str) -> None:
         # 1. Generate this user's long-term key pair(s).
         # <your key generation here>
-        private_key = Ed25519PrivateKey.generate()
-        public_key = private_key.public_key()
+        private_key_ed = Ed25519PrivateKey.generate()
+        private_key_ed_bytes = private_key_ed.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()) #Extract the raw bytes of the private key
+        private_key_ed_text = b64e(private_key_ed_bytes)  # Convert to base64 for storage
 
-        public_key_bytes = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw) #Extract the raw bytes of the public key
-        public_key_text = b64e(public_key_bytes)  # Convert to base64 for storage
+        public_key_ed = private_key_ed.public_key()
+        public_key_ed_bytes = public_key_ed.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw) #Extract the raw bytes of the public key
+        public_key_ed_text = b64e(public_key_ed_bytes)  # Convert to base64 for storage
 
-        private_key_bytes = private_key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()) #Extract the raw bytes of the private key
-        private_key_text = b64e(private_key_bytes)  # Convert to base64 for storage
+#################################################################################################
 
+        private_key_x = X25519PrivateKey.generate()
+        private_key_x_bytes = private_key_x.private_bytes_raw()
+        private_key_x_text = b64e(private_key_x_bytes)
+
+        public_key_x = X25519PrivateKey.public_key()
+        public_key_x_bytes = public_key_x.public_bytes_raw()
+        public_key_x_text = b64e(public_key_x_bytes)
 
         # 2. Store everything in self.state as JSON-friendly values.
         #    Private keys are saved as base64 text with b64e(...) and rebuilt
@@ -309,8 +317,11 @@ class MessagingClient:
         # public_info holds ONLY public values: it is sent to the server and to other users.
         
         self.state.update({
-            "identity_priv": private_key_text,      # b64e(...) of each long-term private key
-            "public_info": {"public_id": public_key_text, "name": name},        # the public values others need (public keys, etc.)
+            "identity_priv": {"private_id_ed": private_key_ed_text, # b64e(...) of each long-term private key
+                              "private_id_x": private_key_x_text},      
+            "public_info": {"public_id_ed": public_key_ed_text,
+                            "public_id_x": public_key_x_text, 
+                            "name": name},        # the public values others need (public keys, etc.)
             "peers": {},              # a dictionary storing the verified public information of other peers you have connected to
             "keys": {},               # a dictionary storing the shared key you have agreed with each peer (as b64e text)
         })
@@ -341,22 +352,32 @@ class MessagingClient:
         # 1. Read each saved private key back from self.state (it is base64
         #    text; use b64d(...) to get the bytes).
         # <read your saved key material here>
-        private_key_text = self.state["identity_priv"]
-        private_key_bytes = b64d(private_key_text)
+        private_key_ed_text = self.state["identity_priv"]["private_id_ed"]
+        private_key_ed_bytes = b64d(private_key_ed_text)
+
+        private_key_x_text = self.state["identity_priv"]["private_id_x"]
+        private_key_x_bytes = b64d(private_key_x_text)
 
         # 2. Turn each one back into a key object from the cryptography library
         #    (for example, with a method such as from_private_bytes), and store
         #    it on self so your other methods can use it.
         # self.<your key> = ...
-        self.private_key = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
+        self.private_key_ed = Ed25519PrivateKey.from_private_bytes(private_key_ed_bytes)
+        self.private_key_x = X25519PrivateKey.from_private_bytes(private_key_x_bytes)
+
 
 
         # 3. If your other methods need the matching public keys handy (for
         #    example to build public_info or to compute the client ID), you can
         #    derive and store those here too.
-        public_key_text = self.state(["public_id"])
-        public_key_bytes = b64d(public_key_text)
-        self.public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
+        public_key_ed_text = self.state["public_id"]["public_id_ed"]
+        public_key_ed_bytes = b64d(public_key_ed_text)
+        self.public_key_ed = Ed25519PublicKey.from_public_bytes(public_key_ed_bytes)
+
+        public_key_x_text = self.state["public_id"]["public_id_x"]
+        public_key_x_bytes = b64d(public_key_x_text)
+        self.public_key_x = Ed25519PublicKey.from_public_bytes(public_key_x_bytes)
+
         return None
         raise NotImplementedError("TODO: load_keys")
 
@@ -502,8 +523,8 @@ class MessagingClient:
         #    Raise SecurityError if the check fails.
         record_public_id_hash = hashlib.sha256(peer_public_id).hexdigest()
 
-        if peer_id != peer_public_id:
-            raise SecurityError
+        if peer_id != record_public_id_hash:
+            raise SecurityError("Peer public ID does not match peer_id")
 
         else:# 3. Return the verified public information.
             return {
@@ -522,30 +543,18 @@ class MessagingClient:
         """
         # 1. Use your own long-term key(s) and the peer's public information to
         #    compute a shared secret that only the two of you can compute.
-        temp_private_key = X25519PrivateKey.generate()
-        temp_public_key = X25519PrivateKey.public_key()
-        temp_public_key_bytes = temp_public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         
-        shared_key = temp_private_key.exchange(temp_public_key)
-        restored_private_key = Ed25519PrivateKey.from_private_bytes(b64d(self.state["identity_priv"]))
-        signed_temp_public_key = (restored_private_key).sign(temp_public_key_bytes)
+        shared_key = self. peer_info["public_info"]["public_id_x"].exchange()
        
-        envelope = {
-            "from": self.state["client_id"],
-            "to": peer_id,
-            "type": "message",
-            "message": signed_temp_public_key,
-            "nonce": None,
-            "header": self.auth_headers("POST", "/send", b64e(temp_public_key_bytes))
-        }
         # 2. Turn that secret into a symmetric key (do not use the raw shared
         #    secret directly as a key; derive a key from it).
         derived_key = HKDF(algorithm = hashes.SHA256(), length = 32, salt = None, info = None ).derive(shared_key)
 
         # 3. Store the key in self.state (keyed by peer_id) so you do not have
         #    to repeat this, and so it survives a restart. Then return it.tImplementedError("TODO: agree_key")
-        self.state["keys"] = derived_key    
-        return signed_temp_public_key.priv.private_bytes(serialization.Encoding.Raw,serialization.PrivateFormat.Raw,serialization.NoEncryption())
+        self.state["keys"][peer_id] = derived_key    
+        return derived_key
+    
         raise NotImplementedError("TODO: agree_key")
 
 
@@ -568,12 +577,13 @@ class MessagingClient:
             except SecurityError:
                 print("Failed to verify peer")
 
-            signed_temp_public_key_bytes = self.agree_key(peer_id, peer_record) #Store public key to end to peer
+            verified_info = self.agree_key(peer_id, peer_record) #Store public key to end to peer
+            signature = self.private_key_ed.sign(b64d(self.state["public_info"]["public_id_x"]))
 
             envelope = {
                 "from": self.state["client_id"],
                 "to": peer_id,
-                "message": b64e(signed_temp_public_key_bytes),
+                "signature": b64e(signature),
                 "nonce": None,
             }
 
@@ -587,8 +597,9 @@ class MessagingClient:
         #    the same key, and use an authenticated mode (not ECB, not plain
         #    CBC/CTR).
         nonce = os.urandom(12)
-        aesgcm = AESGCM(self.state["keys"])
+        aesgcm = AESGCM(self.state["keys"][peer_id])
         encryptedMessage = aesgcm.encrypt(nonce, text.encode("utf-8"), None)
+        signature = self.private_key_ed.sign(text.encode("utf-8"))
         # 3. Put it in an envelope (a dict) that includes "from" (your client
         #    ID) and "to" (peer_id), plus whatever the recipient needs to
         #    decrypt it, and send it with POST /send.
@@ -596,6 +607,7 @@ class MessagingClient:
             "from": self.state["client_id"],
             "to": peer_id,
             "message": b64e(encryptedMessage),
+            "signature": b64e(signature),
             "nonce": b64e(nonce),
         }   
 
@@ -625,8 +637,22 @@ class MessagingClient:
         # 2. Decide what kind of envelope it is. If your design sends any
         #    key-setup envelopes (see agree_key), handle those here and return
         #    None. You may add a helper function for that.
+        if envelope["nonce"] == None:
+            try:
+                peer_record = self._request('GET', f'/lookup/{envelope["from"]}', envelope)
+            except ServerError:
+                print("Unable to retrieve peer record from server")
 
+            try:  
+                self.public_key_ed.verify(b64d(envelope["signature"]), peer_record["public_info"]["public_id_x"]) #Verify te signed public key
+            except InvalidSignature:
+                print("Invalid signature")
+
+            self.agree_key(envelope["from"], peer_record)
+            return None
         # 3. For a normal message, call unprotect_message and return the text.
+        else:
+            return self.unprotect_message(envelope)
 
         raise NotImplementedError("TODO: handle_envelope")
 
@@ -638,12 +664,22 @@ class MessagingClient:
         # 1. Find the shared key for the sender ("from"). If you have no key for
         #    them, this message cannot be for an agreed conversation: raise
         #    SecurityError.
-
+        if self.state["keys"][envelope["from"]] is not None:
+            aesgcm = self.state["keys"][envelope["from"]]
+        else:
+            raise SecurityError("Message is not part of an agreed conversation")
         # 2. Decrypt and check the message with that key. If the authentication
         #    check fails (the message was changed in transit), raise
         #    SecurityError.
+        decryptedMessage = aesgcm.decrypt(envelope["nonce"], b64d(envelope["message"]), None)
+        try:
+            self.public_key_ed.verify(envelope["signature"], decryptedMessage)
+        except:
+            raise SecurityError("Invalid signature")
 
         # 3. Return the recovered text.
+        return decryptedMessage
+    
         raise NotImplementedError("TODO: unprotect_message")
 
     # ----------------------------------------------------------------------
