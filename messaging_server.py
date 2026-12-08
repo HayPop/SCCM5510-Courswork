@@ -93,6 +93,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ===========================================================================
 # TODO: Add any imports you need here.
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey, Ed25519PublicKey)
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import requests
+import hashlib
+import time
 # You may use any standard Python libraries.
 # You must use cryptography.io for all cryptographic functions.
 # Your implementation must work on SCC machines.
@@ -190,12 +201,15 @@ def setup_server_security(httpd: ThreadingHTTPServer, host: str) -> ThreadingHTT
     #    proves its identity with external data, create the data and any 
     #    cryptographic keys here. 
 
+    
+
     # 2. Create any files in the current working directory, only if they are
     #    missing, and reuse them if they already exist (so the identity does
     #    not change each start). Keep private files private; clients will need
     #    the public part (see the client's server_options).
 
     # 3. Wrap httpd so the connection is protected, and return it.
+    return httpd
     raise NotImplementedError("TODO: setup_server_security")
 
 
@@ -227,13 +241,31 @@ def get_caller(req: Request) -> str:
     # 1. Read the proof the client put in req.headers (see auth_headers), and
     #    the client ID it claims to be.
 
+    if req.method != req.headers.get("method"):
+        raise APIError(401, "Incorrect method")
+    if req.path != req.headers.get("path"):
+        raise APIError(401, "Incorrect path")
     # 2. Look up that user's registered public information in USERS, and check
     #    the proof against it. Think about what stops someone replaying a copy
     #    of an earlier request. Hold LOCK while reading shared state.
-
+    client_id = req.headers.get("client_id")
+    with LOCK:
+        if client_id not in USERS:
+            raise APIError(401, f"client id {client_id} not found in USERS")
+        
+        client_public_key_text = USERS[client_id]["public_info"]["public_key_ed"]
+        client_public_key = Ed25519PublicKey.from_public_bytes(b64d(client_public_key_text))
+        signature = b64d(req.headers.get("signature"))
+        header_bytes = encode_fields("header_bytes", req.method, req.path, req.headers.get("timestamp"), req.raw_body)
+        try:
+            client_public_key.verify(signature, header_bytes)
+        except:
+            raise APIError(401, "Invalid signature")
+    
     # 3. If the proof is valid, return the client ID. If anything is missing or
     #    fails, raise APIError(401). You may add endpoints to ROUTES if your
     #    design needs them.
+    return client_id
 
     raise NotImplementedError("TODO: get_caller")
 
@@ -362,12 +394,31 @@ def check_registration(client_id: str, name: str, public_info: dict) -> None:
     """
     # 1. Check public_info is well formed (the fields your clients expect are
     #    present and the right type).
+    if public_info["public_key_ed"] is not None and public_info["public_key_x"] is not None:
+        if isinstance(public_info["public_key_ed"], str) == False or isinstance(public_info["public_key_x"], str) == False:
+            raise APIError(400, "public_fields are not of the correct type")
+    else:
+        raise APIError(400, "public info does not have the long term key and the shared public key")
+
 
     # 2. Check it really belongs to client_id: the same relationship between
     #    the ID and the keys that a client checks in verify_contact_keys.
+    client_public_id_hash = hashlib.sha256(b64d(public_info["public_key_ed"])).hexdigest()
 
+    if client_id != client_public_id_hash:
+        raise APIError(400, f"Client ID: {client_id} is invalid")
+
+    try:
+        client_public_key_ed = Ed25519PublicKey.from_public_bytes(b64d(public_info["public_key_ed"]))
+        client_public_key_x_bytes = b64d(public_info["public_key_x"])
+        signature = b64d(public_info["signature"])
+
+        client_public_key_ed.verify(signature, client_public_key_x_bytes)
+    except:
+        raise APIError(400, "peers public id is not authentic")
     # 3. If anything is wrong, raise APIError(400, ...). Otherwise return
     #    (handle_register will store the user).
+    return
     raise NotImplementedError("TODO: check_registration")
 
 
@@ -384,10 +435,12 @@ def check_envelope(caller: str, envelope: dict) -> None:
     themselves who a message came from (see the client's unprotect_message).
     """
     # 1. Compare the envelope's "from" field with caller.
-
+    if envelope.get("from") != caller:
+        raise APIError(403, "envelope sender does not match authenticated caller")
     # 2. If they do not match, raise APIError(403, ...) so a user cannot send
     #    messages in another user's name. Add any other checks your design
     #    needs. Otherwise return (handle_send will queue the message).
+    return
     raise NotImplementedError("TODO: check_envelope")
 
 
