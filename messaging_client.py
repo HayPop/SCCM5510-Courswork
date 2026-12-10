@@ -143,7 +143,7 @@ POLL_INTERVAL = 1.0   # seconds between mailbox checks
 # setup_server_security.
 # ===========================================================================
 
-URL_SCHEME = "http"
+URL_SCHEME = "https"
 
 
 
@@ -415,7 +415,8 @@ class MessagingClient:
         #    Return {} if your design needs nothing extra.
         raise NotImplementedError("TODO: server_options")
         """
-        return {}
+
+        return {"verify": "server_cert.pem"}
 
     def auth_headers(self, method: str, path: str, body: bytes) -> dict:
         """
@@ -527,18 +528,19 @@ class MessagingClient:
         public_info = record["public_info"]
         signature = b64d(public_info["signature"])
 
-        # 2. Check it really belongs to peer_id. Think about how peer_id relates
-        #    to the keys (this is the check you designed in create_identity).F
-        #    Raise SecurityError if the check fails.
-        peer_public_id_hash = hashlib.sha256(b64d(public_info["public_key_ed"])).hexdigest()
-        if peer_id != peer_public_id_hash:
-            raise SecurityError("Peer public ID does not match peer_id")
+        if self.insecure == False:
+            # 2. Check it really belongs to peer_id. Think about how peer_id relates
+            #    to the keys (this is the check you designed in create_identity).F
+            #    Raise SecurityError if the check fails.
+            peer_public_id_hash = hashlib.sha256(b64d(public_info["public_key_ed"])).hexdigest()
+            if peer_id != peer_public_id_hash:
+                raise SecurityError("Peer public ID does not match peer_id")
 
-        try:
-            peer_public_key_ed = Ed25519PublicKey.from_public_bytes(b64d(public_info["public_key_ed"]))
-            peer_public_key_ed.verify(signature, b64d(public_info["public_key_x"]))
-        except:
-            raise SecurityError("Invalid signature for key setup")
+            try:
+                peer_public_key_ed = Ed25519PublicKey.from_public_bytes(b64d(public_info["public_key_ed"]))
+                peer_public_key_ed.verify(signature, b64d(public_info["public_key_x"]))
+            except:
+                raise SecurityError("Invalid signature for key setup")
 
         return {
             "peer_id": peer_id,
@@ -591,6 +593,7 @@ class MessagingClient:
                 peer_record = self._request('GET', f'/lookup/{peer_id}') #Look up peer_id
             except ServerError as e:
                 print(f"Peer {peer_id} was not found: {e}")
+                return
     
             try:
                 verifiedInfo = self.verify_contact_keys(peer_id, peer_record) #verify keys
@@ -598,6 +601,7 @@ class MessagingClient:
                 self.save_state()
             except SecurityError as e:
                 print(f"Failed to verify peer {peer_id}: {e}")
+                return
 
             self.agree_key(peer_id, peer_record) #Agree key with peer
 
@@ -612,6 +616,7 @@ class MessagingClient:
                 data = self._request('POST', '/send', envelope)
             except ServerError as e:
                 print(f"Error whilst sending key agreement envelope: {e}")
+                return
 
         # 2. Encrypt and authenticate the text with that key, so only peer_id
         #    can read it and any change is detected. Never reuse a nonce/IV with
@@ -635,6 +640,7 @@ class MessagingClient:
             data = self._request('POST', '/send', envelope)
         except ServerError as e:
             print(f"Error whilst sending message envelope: {e}")
+            return
 
 
         return None
@@ -662,7 +668,8 @@ class MessagingClient:
             try:
                 peer_record = self._request('GET', f'/lookup/{peer_id}')
             except ServerError:
-                print("Unable to retrieve peer record from server")
+                print("Failed to retrieve peer record from server")
+                return
 
             try:
                 verifiedPeer = self.verify_contact_keys(peer_id, peer_record)
@@ -693,11 +700,16 @@ class MessagingClient:
         # 2. Decrypt and check the message with that key. If the authentication
         #    check fails (the message was changed in transit), raise
         #    SecurityError.
-        aesgcm = AESGCM(b64d(self.state["keys"][envelope["from"]]))
+        try:
+            aesgcm = AESGCM(b64d(self.state["keys"][envelope["from"]]))
+            decryptedMessage = aesgcm.decrypt(b64d(envelope["nonce"]), b64d(envelope["message"]), None)
+            return decryptedMessage.decode("utf-8")
+        except:
+            raise SecurityError("Authentication failed: message was altered")
 
-        decryptedMessage = aesgcm.decrypt(b64d(envelope["nonce"]), b64d(envelope["message"]), None)
+        
         # 3. Return the recovered text.
-        return decryptedMessage.decode("utf-8")
+        
     
         raise NotImplementedError("TODO: unprotect_message")
 

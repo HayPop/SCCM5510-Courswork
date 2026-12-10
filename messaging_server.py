@@ -104,6 +104,19 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import requests
 import hashlib
 import time
+
+import datetime
+import ipaddress
+import sys
+
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+import json
+import ssl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 # You may use any standard Python libraries.
 # You must use cryptography.io for all cryptographic functions.
 # Your implementation must work on SCC machines.
@@ -197,18 +210,57 @@ def setup_server_security(httpd: ThreadingHTTPServer, host: str) -> ThreadingHTT
 
     host is the hostname clients will use to reach the server.
     """
+    
     # 1. Set up whatever your chosen secure protocol needs. If the server
     #    proves its identity with external data, create the data and any 
-    #    cryptographic keys here. 
+    #    cryptographic keys here.
+    # 
+    cert_path = "server_cert.pem"
+    key_path = "server_key.pem" 
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    if not (os.path.exists(cert_path) and os.path.exists(key_path)):
+        # The subject and issuer are the same (self-signed).
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+        now = datetime.datetime.now(datetime.timezone.utc)
 
-    
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=365))
+            # Subject Alternative Name must include localhost so clients accept it.
+            .add_extension(
+                x509.SubjectAlternativeName([
+                    x509.DNSName(host),
+                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                ]),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
 
-    # 2. Create any files in the current working directory, only if they are
-    #    missing, and reuse them if they already exist (so the identity does
-    #    not change each start). Keep private files private; clients will need
-    #    the public part (see the client's server_options).
+        # 2. Create any files in the current working directory, only if they are
+        #    missing, and reuse them if they already exist (so the identity does
+        #    not change each start). Keep private files private; clients will need
+        #    the public part (see the client's server_options).
+        with open(key_path, "wb") as f:
+            f.write(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ))
+        with open(cert_path, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        print(f"wrote {cert_path} and {key_path} (valid for {host})")
+        
 
     # 3. Wrap httpd so the connection is protected, and return it.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("server_cert.pem", "server_key.pem")
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
     return httpd
     raise NotImplementedError("TODO: setup_server_security")
 
@@ -415,7 +467,7 @@ def check_registration(client_id: str, name: str, public_info: dict) -> None:
 
         client_public_key_ed.verify(signature, client_public_key_x_bytes)
     except:
-        raise APIError(400, "peers public id is not authentic")
+        raise APIError(400, "peers public key is not authentic")
     # 3. If anything is wrong, raise APIError(400, ...). Otherwise return
     #    (handle_register will store the user).
     return
@@ -435,8 +487,9 @@ def check_envelope(caller: str, envelope: dict) -> None:
     themselves who a message came from (see the client's unprotect_message).
     """
     # 1. Compare the envelope's "from" field with caller.
-    if envelope.get("from") != caller:
-        raise APIError(403, "envelope sender does not match authenticated caller")
+    if not INSECURE:
+        if envelope.get("from") != caller:
+            raise APIError(403, "envelope sender does not match authenticated caller")
     # 2. If they do not match, raise APIError(403, ...) so a user cannot send
     #    messages in another user's name. Add any other checks your design
     #    needs. Otherwise return (handle_send will queue the message).

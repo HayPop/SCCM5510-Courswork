@@ -82,7 +82,7 @@ def attack_script(insecure: bool):
         try:
             resp = malory._request("POST", "/send", body=forged_envelope)
             print("YEAH")
-        except messaging_client.ServerError as e:
+        except:
             print(f"FAIL")
         
     finally:
