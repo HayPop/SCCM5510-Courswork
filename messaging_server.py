@@ -217,9 +217,10 @@ def setup_server_security(httpd: ThreadingHTTPServer, host: str) -> ThreadingHTT
     # 
     cert_path = "server_cert.pem"
     key_path = "server_key.pem" 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    
     if not (os.path.exists(cert_path) and os.path.exists(key_path)):
         # The subject and issuer are the same (self-signed).
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
         now = datetime.datetime.now(datetime.timezone.utc)
 
@@ -292,6 +293,20 @@ def get_caller(req: Request) -> str:
     """
     # 1. Read the proof the client put in req.headers (see auth_headers), and
     #    the client ID it claims to be.
+    if not req.headers.get("client_id"):
+        raise APIError(401, "Missing client_id")
+
+    if not req.headers.get("method"):
+        raise APIError(401, "Missing method")
+
+    if not req.headers.get("path"):
+        raise APIError(401, "Missing path")
+
+    if not req.headers.get("timestamp"):
+        raise APIError(401, "Missing timestamp")
+
+    if not req.headers.get("signature"):
+        raise APIError(401, "Missing signature")
 
     if req.method != req.headers.get("method"):
         raise APIError(401, "Incorrect method")
@@ -300,20 +315,25 @@ def get_caller(req: Request) -> str:
     # 2. Look up that user's registered public information in USERS, and check
     #    the proof against it. Think about what stops someone replaying a copy
     #    of an earlier request. Hold LOCK while reading shared state.
+    arival_timestamp = time.time()
+    if abs(arival_timestamp - float(req.headers.get("timestamp"))) > 60:
+        raise APIError(401, f"Time between sending and arrival exceeds 60 seconds")
+    
     client_id = req.headers.get("client_id")
     with LOCK:
+        # Check if client in USERS
         if client_id not in USERS:
             raise APIError(401, f"client id {client_id} not found in USERS")
-        
+
+        # Restore client's signing key and verify the header info
         client_public_key_text = USERS[client_id]["public_info"]["public_key_ed"]
         client_public_key = Ed25519PublicKey.from_public_bytes(b64d(client_public_key_text))
         signature = b64d(req.headers.get("signature"))
         header_bytes = encode_fields("header_bytes", req.method, req.path, req.headers.get("timestamp"), req.raw_body)
         try:
             client_public_key.verify(signature, header_bytes)
-        except:
-            raise APIError(401, "Invalid signature")
-    
+        except InvalidSignature:
+            raise APIError(401, "Invalid signature for public key")
     # 3. If the proof is valid, return the client ID. If anything is missing or
     #    fails, raise APIError(401). You may add endpoints to ROUTES if your
     #    design needs them.
@@ -488,6 +508,7 @@ def check_envelope(caller: str, envelope: dict) -> None:
     """
     # 1. Compare the envelope's "from" field with caller.
     if not INSECURE:
+        #Check if from field in envelope matches sender of the envelope
         if envelope.get("from") != caller:
             raise APIError(403, "envelope sender does not match authenticated caller")
     # 2. If they do not match, raise APIError(403, ...) so a user cannot send

@@ -16,11 +16,12 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
+import sys
 import messaging_server
 import messaging_client
 
 def alter_record_public_info(target_record: str):
+    #Generate malicious keys
     malicious_private_key_ed = Ed25519PrivateKey.generate()
     malicious_private_key_ed_bytes = malicious_private_key_ed.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()) #Extract the raw bytes of the private key
     malicious_private_key_ed_text = messaging_server.b64e(malicious_private_key_ed_bytes)  # Convert to base64 for storage
@@ -39,14 +40,17 @@ def alter_record_public_info(target_record: str):
     malicious_public_key_x_bytes = malicious_public_key_x.public_bytes_raw()
     malicious_public_key_x_text = messaging_server.b64e(malicious_public_key_x_bytes)
 
+    # Generate signature from malicious keys
     signature = messaging_server.b64e(malicious_private_key_ed.sign(malicious_public_key_x_bytes))
 
-    messaging_server.USERS[target_record]["public_info"]["public_key_ed"] = malicious_public_key_ed_text
-    messaging_server.USERS[target_record]["public_info"]["public_key_x"] = malicious_public_key_x_text
-    messaging_server.USERS[target_record]["public_info"]["signature"] = signature
+    with messaging_server.LOCK:
+        messaging_server.USERS[target_record]["public_info"]["public_key_ed"] = malicious_public_key_ed_text
+        messaging_server.USERS[target_record]["public_info"]["public_key_x"] = malicious_public_key_x_text
+        messaging_server.USERS[target_record]["public_info"]["signature"] = signature
 
 
 def attack_script(insecure: bool):
+    # Set up temporary working directory for state files
     source = os.path.abspath(".")
     base = tempfile.mkdtemp(prefix="atk_")
     workdir = os.path.join(base, "run")
@@ -54,9 +58,10 @@ def attack_script(insecure: bool):
 
     host = "localhost"
     port = 8443
-    
+
+    # Start the server 
     os.chdir(workdir)
-    messaging_server.INSECURE = True
+    messaging_server.INSECURE = False
     httpd = messaging_server.ThreadingHTTPServer((host, port), messaging_server.Handler)
     httpd = messaging_server.setup_server_security(httpd, host)
     
@@ -65,6 +70,7 @@ def attack_script(insecure: bool):
               flush=True)
 
     try:
+        # Generate client - alice
         alice = messaging_client.MessagingClient(
             host ="localhost",
             port = 8443,
@@ -72,8 +78,9 @@ def attack_script(insecure: bool):
             name = "alice",
             insecure=insecure
         )
-        alice.connect()
+        alice.connect() # Connect to server
 
+        # Generate client - bob
         bob = messaging_client.MessagingClient(
             host = "localhost",
             port = 8443,
@@ -81,11 +88,17 @@ def attack_script(insecure: bool):
             name = "bob",
             insecure=insecure
         )
-        bob.connect()
+        bob.connect() # Connect to server
 
+        #Run function which replaces Bob's keys with malicious keys
         alter_record_public_info(bob.client_id)
 
-        alice.send_message(bob.client_id, "COMPLETELY NORMAL MESSAGE")
+        #Try and send a message from alice to bob and handle errors
+        try:
+            alice.send_message(bob.client_id, "COMPLETELY NORMAL MESSAGE")
+            print("Insecure mode (attack succeeds): Alice sent a message and Bob received it")
+        except messaging_client.SecurityError as e:
+            print(f"Normal mode (attack fails): {e}")
     finally:
         with messaging_server.LOCK:
             messaging_server.USERS.clear()
@@ -97,10 +110,12 @@ def attack_script(insecure: bool):
 
 
 if __name__ == "__main__":
-    print("*****ATTACK WHEN SYSTEM IS INSECURE*****")
-    attack_script(True)
-    print("*****ATTACK WHEN SYSTEM IS SECURE*****")
-    attack_script(False)
+    if "--insecure" in sys.argv:
+        print("*****ATTACK WHEN SYSTEM IS INSECURE*****")
+        attack_script(True)
+    else:
+        print("*****ATTACK WHEN SYSTEM IS SECURE*****")
+        attack_script(False)
 
 
 

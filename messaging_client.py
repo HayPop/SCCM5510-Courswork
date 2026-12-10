@@ -524,29 +524,24 @@ class MessagingClient:
         record["client_id"] == peer_id proves nothing.
         """
         # 1. Pull the public information out of the record.
-        name = record["name"]
         public_info = record["public_info"]
         signature = b64d(public_info["signature"])
 
-        if self.insecure == False:
+        if not self.insecure:
             # 2. Check it really belongs to peer_id. Think about how peer_id relates
             #    to the keys (this is the check you designed in create_identity).F
             #    Raise SecurityError if the check fails.
             peer_public_id_hash = hashlib.sha256(b64d(public_info["public_key_ed"])).hexdigest()
             if peer_id != peer_public_id_hash:
-                raise SecurityError("Peer public ID does not match peer_id")
+                raise SecurityError("Invalid peer_id")
 
             try:
                 peer_public_key_ed = Ed25519PublicKey.from_public_bytes(b64d(public_info["public_key_ed"]))
                 peer_public_key_ed.verify(signature, b64d(public_info["public_key_x"]))
-            except:
+            except InvalidSignature:
                 raise SecurityError("Invalid signature for key setup")
 
-        return {
-            "peer_id": peer_id,
-            "name": name,
-            "public_info": public_info
-        }
+        return public_info
     
         raise NotImplementedError("TODO: verify_contact_keys")
 
@@ -560,7 +555,7 @@ class MessagingClient:
         # 1. Use your own long-term key(s) and the peer's public information to
         #    compute a shared secret that only the two of you can compute.
         
-        peer_public_key_bytes = b64d(peer_info["public_info"]["public_key_x"])
+        peer_public_key_bytes = b64d(peer_info["public_key_x"])
         peer_public_key_restored = X25519PublicKey.from_public_bytes(peer_public_key_bytes)
         shared_key = self.private_key_x.exchange(peer_public_key_restored)
        
@@ -585,38 +580,39 @@ class MessagingClient:
         # 1. If you have no shared key with peer_id yet: look them up
         #    (GET /lookup/<peer_id>), verify their keys (verify_contact_keys),
         #    and agree a key (agree_key).
+        # Check if message exceeds 300 characters
         if len(text) > 300:
             raise ValueError("Message exceeds 300 characters")
-    
+
+        #Check peer has been verified
         if peer_id not in self.state["peers"]:
             try:
                 peer_record = self._request('GET', f'/lookup/{peer_id}') #Look up peer_id
             except ServerError as e:
-                print(f"Peer {peer_id} was not found: {e}")
-                return
+                raise SecurityError(f"Peer {peer_id} was not found: {e}")
     
             try:
-                verifiedInfo = self.verify_contact_keys(peer_id, peer_record) #verify keys
-                self.state["peers"][peer_id] = verifiedInfo
+                verified_public_info = self.verify_contact_keys(peer_id, peer_record) #verify keys
+                self.state["peers"][peer_id] = verified_public_info
+                self.agree_key(peer_id, verified_public_info) #Agree key with peer
                 self.save_state()
             except SecurityError as e:
-                print(f"Failed to verify peer {peer_id}: {e}")
-                return
+                raise SecurityError(f"Failed to verify peer: {e}")
 
-            self.agree_key(peer_id, peer_record) #Agree key with peer
+            signature = self.private_key_ed.sign(encode_fields("key_setup", self.client_id, peer_id))
 
             envelope = {
-                "from": self.state["client_id"],
+                "from": self.client_id,
                 "to": peer_id,
                 "type": "keySetup",
+                "signature": b64e(signature),
                 "nonce": None,
             }
 
             try:
                 data = self._request('POST', '/send', envelope)
             except ServerError as e:
-                print(f"Error whilst sending key agreement envelope: {e}")
-                return
+                raise ServerError(f"Failed to send envelope: {e}")
 
         # 2. Encrypt and authenticate the text with that key, so only peer_id
         #    can read it and any change is detected. Never reuse a nonce/IV with
@@ -639,8 +635,7 @@ class MessagingClient:
         try:
             data = self._request('POST', '/send', envelope)
         except ServerError as e:
-            print(f"Error whilst sending message envelope: {e}")
-            return
+            raise SecurityError(f"Failed to send envelope: {e}")
 
 
         return None
@@ -664,25 +659,37 @@ class MessagingClient:
         #    key-setup envelopes (see agree_key), handle those here and return
         #    None. You may add a helper function for that.
         peer_id = envelope["from"]
-        if envelope["type"] == "keySetup":
+        if envelope.get("type") == "keySetup":
+            # Get records of sender form the server
             try:
                 peer_record = self._request('GET', f'/lookup/{peer_id}')
-            except ServerError:
-                print("Failed to retrieve peer record from server")
-                return
+            except ServerError as e:
+                raise ServerError(f"Failed to retrieve peer record from server: {e}")
 
+            # Verify sender's contact keys
             try:
                 verifiedPeer = self.verify_contact_keys(peer_id, peer_record)
                 self.state["peers"][envelope["from"]] = verifiedPeer
                 self.save_state()
-            except:
-                raise SecurityError("Invalid peer")
+            except SecurityError as e:
+                raise SecurityError(f"Failed to verify contact keys with peer: {e}")
 
-            self.agree_key(peer_id, peer_record)
+            # Verify sender is authentic
+            try:
+                peer_public_key_ed_text = peer_record["public_info"]["public_key_ed"]
+                peer_public_key_ed = Ed25519PublicKey.from_public_bytes(b64d(peer_public_key_ed_text))
+
+                peer_public_key_ed.verify(b64d(envelope.get("signature")), encode_fields("key_setup", envelope.get("from"), envelope.get("to")))
+            except InvalidSignature:
+                raise SecurityError("Failed to verify peer")
+
+            self.agree_key(peer_id, verifiedPeer)
             return None
         # 3. For a normal message, call unprotect_message and return the text.
-        else:
+        elif envelope.get("type") == "message":
             return self.unprotect_message(envelope)
+        else:
+            raise SecurityError(f"Unexpected envelope type: {envelope.get("type")}")
 
         raise NotImplementedError("TODO: handle_envelope")
 
@@ -704,8 +711,8 @@ class MessagingClient:
             aesgcm = AESGCM(b64d(self.state["keys"][envelope["from"]]))
             decryptedMessage = aesgcm.decrypt(b64d(envelope["nonce"]), b64d(envelope["message"]), None)
             return decryptedMessage.decode("utf-8")
-        except:
-            raise SecurityError("Authentication failed: message was altered")
+        except (ValueError, KeyError, TypeError) as e:
+            raise SecurityError(f"Authentication failed: message was altered: {e}")
 
         
         # 3. Return the recovered text.
